@@ -31,6 +31,7 @@ use color_eyre::eyre::Result;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
+use crossterm::event::KeyModifiers;
 use ratatui::layout::Constraint;
 use ratatui::layout::Layout;
 use ratatui::layout::Rect;
@@ -617,16 +618,21 @@ impl PickerState {
 
     async fn handle_key(&mut self, key: KeyEvent) -> Result<Option<SessionSelection>> {
         self.inline_error = None;
-        match key.code {
-            KeyCode::Esc => return Ok(Some(SessionSelection::StartFresh)),
-            KeyCode::Char('c')
-                if key
-                    .modifiers
-                    .contains(crossterm::event::KeyModifiers::CONTROL) =>
-            {
+        match key {
+            KeyEvent {
+                code: KeyCode::Esc, ..
+            } => return Ok(Some(SessionSelection::StartFresh)),
+            KeyEvent {
+                code: KeyCode::Char('c'),
+                modifiers,
+                ..
+            } if modifiers.contains(KeyModifiers::CONTROL) => {
                 return Ok(Some(SessionSelection::Exit));
             }
-            KeyCode::Enter => {
+            KeyEvent {
+                code: KeyCode::Enter,
+                ..
+            } => {
                 if let Some(row) = self.filtered_rows.get(self.selected) {
                     let path = row.path.clone();
                     let thread_id = match row.thread_id {
@@ -656,14 +662,42 @@ impl PickerState {
                     self.request_frame();
                 }
             }
-            KeyCode::Up => {
+            // Some terminals (or configurations) send Control key chords as
+            // C0 control characters without reporting the CONTROL modifier.
+            // Handle fallbacks for Ctrl-P/N here so navigation works everywhere.
+            KeyEvent {
+                code: KeyCode::Up, ..
+            }
+            | KeyEvent {
+                code: KeyCode::Char('p'),
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            }
+            | KeyEvent {
+                code: KeyCode::Char('\u{0010}'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } /* ^P */ => {
                 if self.selected > 0 {
                     self.selected -= 1;
                     self.ensure_selected_visible();
                 }
                 self.request_frame();
             }
-            KeyCode::Down => {
+            KeyEvent {
+                code: KeyCode::Down,
+                ..
+            }
+            | KeyEvent {
+                code: KeyCode::Char('n'),
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            }
+            | KeyEvent {
+                code: KeyCode::Char('\u{000e}'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } /* ^N */ => {
                 if self.selected + 1 < self.filtered_rows.len() {
                     self.selected += 1;
                     self.ensure_selected_visible();
@@ -671,7 +705,10 @@ impl PickerState {
                 self.maybe_load_more_for_scroll();
                 self.request_frame();
             }
-            KeyCode::PageUp => {
+            KeyEvent {
+                code: KeyCode::PageUp,
+                ..
+            } => {
                 let step = self.view_rows.unwrap_or(10).max(1);
                 if self.selected > 0 {
                     self.selected = self.selected.saturating_sub(step);
@@ -679,7 +716,10 @@ impl PickerState {
                     self.request_frame();
                 }
             }
-            KeyCode::PageDown => {
+            KeyEvent {
+                code: KeyCode::PageDown,
+                ..
+            } => {
                 if !self.filtered_rows.is_empty() {
                     let step = self.view_rows.unwrap_or(10).max(1);
                     let max_index = self.filtered_rows.len().saturating_sub(1);
@@ -689,21 +729,28 @@ impl PickerState {
                     self.request_frame();
                 }
             }
-            KeyCode::Tab => {
+            KeyEvent {
+                code: KeyCode::Tab, ..
+            } => {
                 self.toggle_sort_key();
                 self.request_frame();
             }
-            KeyCode::Backspace => {
+            KeyEvent {
+                code: KeyCode::Backspace,
+                ..
+            } => {
                 let mut new_query = self.query.clone();
                 new_query.pop();
                 self.set_query(new_query);
             }
-            KeyCode::Char(c) => {
+            KeyEvent {
+                code: KeyCode::Char(c),
+                modifiers,
+                ..
+            } => {
                 // basic text input for search
-                if !key
-                    .modifiers
-                    .contains(crossterm::event::KeyModifiers::CONTROL)
-                    && !key.modifiers.contains(crossterm::event::KeyModifiers::ALT)
+                if !modifiers.contains(KeyModifiers::CONTROL)
+                    && !modifiers.contains(KeyModifiers::ALT)
                 {
                     let mut new_query = self.query.clone();
                     new_query.push(c);
@@ -2736,6 +2783,119 @@ mod tests {
 
         assert_eq!(state.scroll_top, initial_top);
         assert_eq!(state.selected, state.filtered_rows.len().saturating_sub(2));
+    }
+
+    fn state_with_items(item_count: usize) -> PickerState {
+        let loader: PageLoader = Arc::new(|_| {});
+        let mut state = PickerState::new(
+            PathBuf::from("/tmp"),
+            FrameRequester::test_dummy(),
+            loader,
+            ProviderFilter::MatchDefault(String::from("openai")),
+            /*show_all*/ true,
+            /*filter_cwd*/ None,
+            SessionPickerAction::Resume,
+        );
+
+        let mut items = Vec::new();
+        for idx in 0..item_count {
+            let ts = format!("2025-02-{:02}T00:00:00Z", idx + 1);
+            let preview = format!("item-{idx}");
+            let path = format!("/tmp/item-{idx}.jsonl");
+            items.push(make_item(&path, &ts, &preview));
+        }
+
+        state.reset_pagination();
+        state.ingest_page(page(
+            items, /*next_cursor*/ None, /*num_scanned_files*/ item_count,
+            /*reached_scan_cap*/ false,
+        ));
+        state.update_view_rows(/*rows*/ 5);
+        state
+    }
+
+    #[tokio::test]
+    async fn ctrl_p_moves_selection_up_like_up() {
+        let mut state = state_with_items(10);
+        state.selected = 5;
+        state.ensure_selected_visible();
+
+        state
+            .handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+
+        assert_eq!(state.selected, 4);
+    }
+
+    #[tokio::test]
+    async fn ctrl_n_moves_selection_down_like_down() {
+        let mut state = state_with_items(10);
+        state.selected = 4;
+        state.ensure_selected_visible();
+
+        state
+            .handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+
+        assert_eq!(state.selected, 5);
+    }
+
+    #[tokio::test]
+    async fn raw_ctrl_p_and_n_navigate_without_mutating_query() {
+        let mut state = state_with_items(10);
+        state.set_query("item".to_string());
+        state.selected = 5;
+        state.ensure_selected_visible();
+
+        state
+            .handle_key(KeyEvent::new(KeyCode::Char('\u{0010}'), KeyModifiers::NONE))
+            .await
+            .unwrap();
+
+        assert_eq!(state.query, "item");
+        assert_eq!(state.selected, 4);
+
+        state
+            .handle_key(KeyEvent::new(KeyCode::Char('\u{000e}'), KeyModifiers::NONE))
+            .await
+            .unwrap();
+
+        assert_eq!(state.query, "item");
+        assert_eq!(state.selected, 5);
+    }
+
+    #[tokio::test]
+    async fn ctrl_p_and_raw_ctrl_n_respect_navigation_boundaries() {
+        let mut state = state_with_items(10);
+
+        state
+            .handle_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert_eq!(state.selected, 0);
+
+        state
+            .handle_key(KeyEvent::new(KeyCode::Char('\u{0010}'), KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(state.selected, 0);
+
+        state.selected = state.filtered_rows.len().saturating_sub(1);
+        state.ensure_selected_visible();
+
+        state
+            .handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert_eq!(state.selected, state.filtered_rows.len().saturating_sub(1));
+
+        state
+            .handle_key(KeyEvent::new(KeyCode::Char('\u{000e}'), KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(state.selected, state.filtered_rows.len().saturating_sub(1));
     }
 
     #[tokio::test]
